@@ -1,0 +1,6 @@
+4-过程/temp/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+.build/
+DerivedData/
