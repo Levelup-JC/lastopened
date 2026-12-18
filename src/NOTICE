@@ -1,0 +1,10 @@
+LastOpened
+
+This application does not include third-party source code. The global shortcut
+is registered with the system RegisterEventHotKey API.
+
+The search panel's look and behavior were informed by Easy Finder 1.4.11, a
+closed-source app. Its underlying open-source project, Filetor (MIT, David
+Praznik, https://github.com/davidpraznik/Filetor), is a dual-pane file manager
+whose search filters the current folder. LastOpened searches file names through
+Spotlight across the home directory, so none of Filetor's code is reused.

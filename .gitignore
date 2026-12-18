@@ -1,6 +1,14 @@
-4-过程/temp/
-.DS_Store
-*.xcuserstate
-xcuserdata/
+# Local project notes and working files. The public repo keeps source, docs, and LICENSE.
+项目说明.md
+1-产出/
+2-草稿/
+3-素材/
+4-过程/
+9-归档/
+
+# Build output
 .build/
 DerivedData/
+*.xcuserstate
+xcuserdata/
+.DS_Store

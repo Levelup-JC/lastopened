@@ -1,17 +1,61 @@
-# 文件速搜
+# LastOpened
 
-极简 Mac 文件搜索工具：全局快捷键呼出一个搜索框，按文件名搜，每条结果标出「最近打开时间」和「修改时间」，同名文件一眼看出哪份是最新版。
+A small macOS menu-bar app for one job: find a file by name, and tell copies of the same name apart by when each one was last opened and last modified.
 
-状态：可用（2026-12-17）。应用在 `1-产出/文件速搜.app`，用法见 `1-产出/使用说明.md`，构建见 `4-过程/src/README.md`。
+The interface is in Chinese. The English name is LastOpened; the Chinese name is 文件速搜.
 
-## 来源与取舍
+![Search results for Report.md. The three rows are demo files under /Users/me/Documents/LastOpened-demo. This picture is rendered from the same SwiftUI layout as the app, not a photograph of a running window.](docs/search.png)
 
-- 参考：Easy Finder 1.4.11 的搜索框（闭源，Dream Ahead），它底层基于开源 [Filetor](https://github.com/davidpraznik/Filetor)（MIT，Swift/SwiftUI，双栏文件管理器）。
-- 决定：不 fork 整个 Filetor（双栏、文件夹树等都用不上），新写一个只有搜索框的小应用；外观和交互沿用 Easy Finder 的搜索框。Filetor 的搜索只过滤当前文件夹，和这里用的 Spotlight 全盘文件名搜索不是同一件事，没有复用它的代码，说明见 `4-过程/src/NOTICE`。
-- 全局快捷键用系统的 `RegisterEventHotKey` 自己注册。sindresorhus/KeyboardShortcuts 依赖 SwiftUI 预览宏，本机只有 Command Line Tools、没有完整 Xcode，编不过，所以没用。
-- 「最近打开时间」直接读 Spotlight 的 kMDItemLastUsedDate，不自己记录。
+## What it does
 
-## 目录
+- A global shortcut (⇧⌥Space by default, changeable from the menu-bar menu) shows a search panel. Esc hides it. The app stays running with no Dock icon.
+- Text without `/` matches the file name, and every other word has to appear somewhere in the full path.
+- Text with `/` has to appear as one unbroken piece of the full path. `notes/Report` matches `.../LastOpened-demo/notes/Report.md`. It does not match a path that has another folder in between those two pieces.
+- Search covers the home directory. Library, `node_modules`, `.git`, DerivedData, caches and logs are skipped by default. Turn that off from the menu.
+- Up to 200 results. Tighter matches come first, then the more recent of last opened and last modified.
+- Inside a group of identical file names, one row is tagged 最近打开 (opened most recently) and one is tagged 最新修改 (modified most recently). Both tags can land on the same file. A name that appears only once gets no tag.
+- Times are shown both relatively and absolutely, for example `打开 今天 13:04` and `修改 3月1日 12:00`. A file with no open record says 未打开过.
 
-- 1-产出：可运行的 .app、使用说明、验证截图
-- 4-过程/src：源码（git 仓库在本项目根目录）
+Keyboard: ↑↓ move, ↵ opens the file through Launch Services (which is what updates the last-opened time), ⌘↵ reveals it in Finder, ⌘C copies the full path.
+
+## Why not Spotlight / Finder?
+
+Checked on macOS 26.6.2 (build 25G83) with three demo files that share a name, `Report.md`, in `notes`, `drafts` and `archive/2024` under a folder called `LastOpened-demo`. Each file has a different modification date. Each one was opened with TextEdit, and `mdls` then showed a distinct `kMDItemLastUsedDate` for each.
+
+Spotlight (⌘Space) does not answer this. The menu is an app launcher: typing a file name does not produce a file list, so there is no full path, no last-opened time, no sort by last opened, and no result count to raise. Choosing 显示全部 (Show All) hands the query to Finder.
+
+The index itself can do the search. `mdfind -name Report.md` finds files by name, and `kMDItemLastUsedDate` is the last-opened time. A name query for `README.md` on this Mac returned 30,188 hits, so the index is not capped at a short list. `mdfind` prints paths and can count matches. It does not group copies of one name or mark which copy was opened last.
+
+Finder search (⌘F) finds the same files and shows the full path in list view. A saved search is a smart folder with the same results. The list-view columns exposed for a search window are name, modification date, creation date, size, kind, label, version and comment. There is no last-opened column in that set. The View menu's 排序方式 (Arrange By) does include 上次打开日期, so Finder can order a folder by last opened, and `com.apple.finder` has a `dateLastOpened` column, but that column is off by default and is not one of the columns a search window shows. Adding it still would not tag, inside each same-name group, which copy was opened last and which was modified last.
+
+So the system already finds the files, shows their paths, and can sort by last opened. What it does not do in one list is show the last-opened time on every row and mark the newest copy of a repeated name. That is the part LastOpened adds.
+
+## Install
+
+Requires macOS 14 or later and the Swift toolchain that comes with Xcode or the Command Line Tools. Built with Swift 6.3.
+
+```bash
+cd src
+chmod +x build-app.sh
+./build-app.sh
+open "$HOME/Applications/LastOpened.app"
+```
+
+`./build-app.sh /tmp/LastOpened.app` writes the app somewhere else. `swift build -c release` only compiles it.
+
+The build is ad-hoc signed, not signed with a Developer ID and not notarized. The first time you open it, macOS shows that it cannot verify the developer. Right-click the app, choose Open, and confirm. After that, a normal double-click works.
+
+## Limits
+
+- Last opened comes from Spotlight's `kMDItemLastUsedDate`. A file read from a terminal, opened inside an editor, or written by a script often has no open record, and the row then says 未打开过.
+- Spotlight lags behind new and renamed files. When a query matches nothing, the app walks the home directory instead. That walk has no last-opened time.
+- Search stops at the home directory. External disks and network volumes are not included.
+- The directory walk skips `node_modules`, `.git`, `Library` and similar folders even when the menu option is off. The menu option only changes the Spotlight results.
+
+## Credit
+
+The panel follows the search panel of Easy Finder 1.4.11 (closed source). The open-source app underneath it, [Filetor](https://github.com/davidpraznik/Filetor) (MIT), searches inside the current folder of a dual-pane manager. This app does not use Filetor's code. See [src/NOTICE](src/NOTICE).
+
+## License
+
+[MIT](LICENSE).
