@@ -3,13 +3,18 @@ import Carbon.HIToolbox
 import SwiftUI
 
 /// A global shortcut stored as a key code plus modifier flags.
-struct Hotkey: Codable, Equatable {
+public struct Hotkey: Codable, Equatable, Sendable {
     var keyCode: UInt16
     var modifiers: UInt
 
-    /// Shift-Option-Space. Command-space is Spotlight, and option-command-space,
-    /// control-space and control-option-space are often already taken.
-    static let fallback = Hotkey(keyCode: UInt16(kVK_Space), modifiers: UInt(NSEvent.ModifierFlags([.shift, .option]).rawValue))
+    /// Shift-Option-Space. Command-space, option-command-space, control-space
+    /// and control-option-space are already taken on this Mac.
+    public static let fallback = Hotkey(keyCode: UInt16(kVK_Space), modifiers: UInt(NSEvent.ModifierFlags([.shift, .option]).rawValue))
+
+    public init(keyCode: UInt16, modifiers: UInt) {
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+    }
 
     var carbonModifiers: UInt32 {
         var flags: UInt32 = 0
@@ -21,7 +26,7 @@ struct Hotkey: Codable, Equatable {
         return flags
     }
 
-    var display: String {
+    public var display: String {
         let mods = NSEvent.ModifierFlags(rawValue: modifiers)
         var text = ""
         if mods.contains(.control) { text += "⌃" }
@@ -49,122 +54,80 @@ struct Hotkey: Codable, Equatable {
     }
 }
 
-/// Registers one global hotkey and keeps it in UserDefaults so the menu can change it.
-enum HotkeyCenter {
-    private static let defaultsKey = "showSearchHotkey"
-    private static var defaults: UserDefaults { UserDefaults(suiteName: "app.levelup.lastopened") ?? .standard }
-    // Carbon registration is main-thread only. The handler hops back to the main actor before calling out.
-    nonisolated(unsafe) private static var hotKeyID = EventHotKeyID(signature: OSType(0x4653_5343), id: 1) // 'FSSC'
-    nonisolated(unsafe) private static var hotKeyRef: EventHotKeyRef?
-    nonisolated(unsafe) private static var handlerInstalled = false
-    nonisolated(unsafe) static var onPressed: (@MainActor () -> Void)?
+/// The part of hotkey registration that does not touch Carbon, so tests can see a conflict.
+public struct HotkeyRegistration: Equatable {
+    public var registered: Bool
+    public var saved: Hotkey
+    public var message: String?
 
-    static var current: Hotkey {
-        get {
-            guard let data = defaults.data(forKey: defaultsKey),
-                  let value = try? JSONDecoder().decode(Hotkey.self, from: data) else {
-                return .fallback
-            }
-            return value
+    public static func outcome(status: OSStatus, hotkey: Hotkey) -> HotkeyRegistration {
+        if status == noErr {
+            return HotkeyRegistration(registered: true, saved: hotkey, message: nil)
         }
-        set {
-            if let data = try? JSONEncoder().encode(newValue) {
-                defaults.set(data, forKey: defaultsKey)
-            }
-            register(newValue)
-        }
-    }
-
-    static func start() {
-        installHandler()
-        register(current)
-    }
-
-    private static func installHandler() {
-        guard !handlerInstalled else { return }
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
-            var identifier = EventHotKeyID()
-            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-                              nil, MemoryLayout<EventHotKeyID>.size, nil, &identifier)
-            if identifier.signature == HotkeyCenter.signature {
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated { HotkeyCenter.onPressed?() }
-                }
-            }
-            return noErr
-        }, 1, &spec, nil, nil)
-        handlerInstalled = true
-    }
-
-    /// Read from the Carbon callback, which cannot capture context.
-    private static var signature: UInt32 { hotKeyID.signature }
-
-    private static func register(_ hotkey: Hotkey) {
-        if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(
-            UInt32(hotkey.keyCode),
-            hotkey.carbonModifiers,
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &ref
+        return HotkeyRegistration(
+            registered: false,
+            saved: hotkey,
+            message: "快捷键 \(hotkey.display) 可能被旧版或其他应用占用，请点菜单栏「LastOpened !」改键或重试。"
         )
-        hotKeyRef = status == noErr ? ref : nil
     }
 }
 
-/// A menu item that shows the current shortcut and records a new one on click.
-final class HotkeyMenuItem: NSMenuItem {
-    private var recording = false
-    private var monitor: Any?
-    nonisolated(unsafe) static weak var shared: HotkeyMenuItem?
+/// Preserve a working shortcut until its replacement has been registered successfully.
+struct ShortcutState {
+    private(set) var active: Hotkey?
+    private(set) var warning: String?
 
-    init() {
-        super.init(title: "", action: nil, keyEquivalent: "")
-        target = self
-        action = #selector(beginRecording)
-        HotkeyMenuItem.shared = self
-        refreshTitle()
+    mutating func request(_ key: Hotkey, register: (Hotkey) -> OSStatus) -> Bool {
+        if active == key { warning = nil; return true }
+        let outcome = HotkeyRegistration.outcome(status: register(key), hotkey: key)
+        warning = outcome.message
+        if outcome.registered { active = key }
+        return outcome.registered
+    }
+}
+
+@MainActor
+enum HotkeyCenter {
+    private static let defaultsKey = "showSearchHotkey"
+    private static var reference: EventHotKeyRef?
+    private static var handlerInstalled = false
+    private static var state = ShortcutState()
+    static var onPressed: (() -> Void)?
+    static var active: Hotkey? { state.active }
+
+    static var saved: Hotkey {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+              let value = try? JSONDecoder().decode(Hotkey.self, from: data) else { return .fallback }
+        return value
     }
 
-    required init(coder: NSCoder) { fatalError() }
-
-    private func refreshTitle() {
-        title = recording ? "请按下新的快捷键…" : "快捷键：\(HotkeyCenter.current.display)"
-    }
-
-    @objc private func beginRecording() {
-        recording = true
-        refreshTitle()
-        // Local monitors see every key while the app is active, so arm this only
-        // after the menu has closed and the user is actually choosing a shortcut.
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                HotkeyMenuItem.shared?.armMonitor()
-            }
+    static func register(_ key: Hotkey, save: Bool) -> String? {
+        if !handlerInstalled {
+            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+                var id = EventHotKeyID()
+                let code = GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+                guard code == noErr, id.signature == 0x4653_3230, id.id == 1 else { return OSStatus(eventNotHandledErr) }
+                DispatchQueue.main.async { HotkeyCenter.onPressed?() }
+                return noErr
+            }, 1, &spec, nil, nil)
+            guard status == noErr else { return "无法接收快捷键，请从菜单栏显示搜索或重试。" }
+            handlerInstalled = true
         }
-    }
-
-    fileprivate func armMonitor() {
-        guard recording else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let keyCode = event.keyCode
-            let modifiers = event.modifierFlags
-            MainActor.assumeIsolated { HotkeyMenuItem.shared?.capture(keyCode: keyCode, modifiers: modifiers) }
-            return nil
+        let success = state.request(key) { value in
+            var candidate: EventHotKeyRef?
+            let status = RegisterEventHotKey(UInt32(value.keyCode), value.carbonModifiers,
+                EventHotKeyID(signature: 0x4653_3230, id: 1), GetApplicationEventTarget(),
+                UInt32(kEventHotKeyExclusive), &candidate)
+            guard status == noErr, let candidate else { return status == noErr ? OSStatus(paramErr) : status }
+            if let reference { UnregisterEventHotKey(reference) }
+            reference = candidate
+            return noErr
         }
-    }
-
-    fileprivate func capture(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-        recording = false
-        let mods = modifiers.intersection([.command, .option, .control, .shift])
-        if keyCode != UInt16(kVK_Escape), !mods.isEmpty {
-            HotkeyCenter.current = Hotkey(keyCode: keyCode, modifiers: mods.rawValue)
+        if success, save, let data = try? JSONEncoder().encode(key) {
+            UserDefaults.standard.set(data, forKey: defaultsKey)
         }
-        refreshTitle()
+        return state.warning
     }
 }
