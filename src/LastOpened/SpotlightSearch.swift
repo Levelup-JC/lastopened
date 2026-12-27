@@ -1,99 +1,104 @@
 import Foundation
 
-/// Filename search over Spotlight. Everything here runs on the main actor,
-/// which is the thread NSMetadataQuery delivers its notifications on.
-@MainActor
-final class SpotlightSearch: NSObject {
-    private var query: NSMetadataQuery?
-    private var timeout: Task<Void, Never>?
-    private var pending: ((Result<[FileHit], SpotlightFailure>) -> Void)?
-    private var limit: Int?
-    private var keep: ((FileHit) -> Bool)?
+/// Each request owns its query. All mutable Foundation objects live on one serial queue.
+final class SpotlightSearch: @unchecked Sendable {
+    private let queue = OperationQueue()
+    private let root: SearchRoot
+    private let parsed: PathQuery
+    private var metadata: NSMetadataQuery?
+    private var observers: [NSObjectProtocol] = []
+    enum Update: Sendable { case rows([FileHit]), unavailable }
+    private var continuation: AsyncStream<Update>.Continuation?
+    private var sentFirst = false
+    private var stopped = false
+    private let cancellation = Progress(totalUnitCount: 1)
 
-    func stop() {
-        finish(.success([]), deliver: false)
+    init(_ root: SearchRoot, _ parsed: PathQuery) {
+        self.root = root
+        self.parsed = parsed
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
     }
 
-    /// `limit` caps what comes back. `keep` drops non-matching paths while collecting, so a
-    /// common file name does not fill the cap before the caller's path filter runs.
-    func search(nameContains text: String, under root: URL, limit: Int?, keep: ((FileHit) -> Bool)? = nil) async -> Result<[FileHit], SpotlightFailure> {
-        // Leave a query that is still gathering alone. Stopping it drops the result the caller is waiting for.
-        guard pending == nil else {
-            return .failure(SpotlightFailure(message: "上一次搜索还没结束"))
-        }
-        return await withCheckedContinuation { continuation in
-            let metadata = NSMetadataQuery()
-            metadata.searchScopes = [root as NSURL]
-            metadata.predicate = NSPredicate(format: "kMDItemFSName CONTAINS[cd] %@", text)
-            metadata.sortDescriptors = [
-                NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false),
-                NSSortDescriptor(key: "kMDItemContentModificationDate", ascending: false),
-            ]
-
-            pending = { continuation.resume(returning: $0) }
-            self.limit = limit
-            self.keep = keep
-            query = metadata
-
-            NotificationCenter.default.addObserver(
-                self,
-                selector: #selector(gatheringFinished(_:)),
-                name: .NSMetadataQueryDidFinishGathering,
-                object: metadata
-            )
-
-            if !metadata.start() {
-                finish(.failure(SpotlightFailure(message: "Spotlight 没有启动搜索")))
-                return
+    func results() -> AsyncStream<Update> {
+        AsyncStream { stream in
+            stream.onTermination = { [self] _ in
+                cancellation.cancel()
+                queue.addOperation { self.stop() }
             }
-
-            timeout = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
-                guard !Task.isCancelled else { return }
-                self?.finish(.failure(SpotlightFailure(message: "搜索超时")))
+            queue.addOperation {
+                guard !self.stopped else { stream.finish(); return }
+                self.continuation = stream
+                let q = NSMetadataQuery()
+                self.metadata = q
+                q.operationQueue = self.queue
+                q.searchScopes = [self.root.url as NSURL]
+                q.notificationBatchingInterval = 0.08
+                q.predicate = NSPredicate(format: "kMDItemFSName CONTAINS[cd] %@", self.parsed.fileNameContains)
+                q.sortDescriptors = [
+                    NSSortDescriptor(key: "kMDItemLastUsedDate", ascending: false),
+                    NSSortDescriptor(key: "kMDItemContentModificationDate", ascending: false),
+                ]
+                for (name, final) in [(Notification.Name.NSMetadataQueryGatheringProgress, false),
+                                      (.NSMetadataQueryDidFinishGathering, true)] {
+                    self.observers.append(NotificationCenter.default.addObserver(forName: name, object: q,
+                            queue: nil) { [weak self] _ in
+                        self?.queue.addOperation { [weak self] in self?.collect(final: final) }
+                    })
+                }
+                guard q.start() else { stream.yield(.unavailable); self.stop(); return }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
+                    self?.queue.addOperation { [weak self] in
+                        guard let self, !self.stopped else { return }
+                        // A progress snapshot is never a complete answer on timeout.
+                        self.continuation?.yield(.unavailable)
+                        self.stop()
+                    }
+                }
             }
         }
     }
 
-    @objc private func gatheringFinished(_ notification: Notification) {
-        guard let metadata = notification.object as? NSMetadataQuery else { return }
-        metadata.disableUpdates()
-        let hits = Self.collect(metadata, limit: limit, keep: keep)
-        finish(.success(hits))
+    private func stop() {
+        guard !stopped else { return }
+        stopped = true
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        metadata?.stop()
+        metadata = nil
+        continuation?.finish()
+        continuation = nil
     }
 
-    private func finish(_ result: Result<[FileHit], SpotlightFailure>, deliver: Bool = true) {
-        timeout?.cancel()
-        timeout = nil
-        if let query { NotificationCenter.default.removeObserver(self, name: .NSMetadataQueryDidFinishGathering, object: query) }
-        query?.stop()
-        query = nil
-        let callback = pending
-        pending = nil
-        if deliver { callback?(result) }
-    }
-
-    private static func collect(_ query: NSMetadataQuery, limit: Int?, keep: ((FileHit) -> Bool)?) -> [FileHit] {
+    private func collect(final: Bool) {
+        guard let q = metadata, final || !sentFirst else { return }
+        q.disableUpdates()
         var hits: [FileHit] = []
-        let cap = limit ?? query.resultCount
-        for index in 0..<query.resultCount {
-            guard hits.count < cap else { break }
-            guard let item = query.result(at: index) as? NSMetadataItem else { continue }
-            let name = item.value(forAttribute: "kMDItemFSName") as? String ?? ""
-            let path = item.value(forAttribute: "kMDItemPath") as? String
-                ?? (item.value(forAttribute: NSMetadataItemPathKey) as? String)
-                ?? ""
-            guard !path.isEmpty, !name.isEmpty, !name.hasPrefix(".") else { continue }
-            let hit = FileHit(
-                    id: path,
-                    name: name,
-                    path: path,
-                    lastUsed: item.value(forAttribute: "kMDItemLastUsedDate") as? Date,
-                    modified: item.value(forAttribute: "kMDItemContentModificationDate") as? Date
-                )
-            if let keep, !keep(hit) { continue }
-            hits.append(hit)
+        var limit = CandidateLimit()
+        for index in 0..<q.resultCount {
+            if cancellation.isCancelled || (!final && hits.count >= 8) { break }
+            guard let item = q.result(at: index) as? NSMetadataItem,
+                  let path = item.value(forAttribute: "kMDItemPath") as? String,
+                  root.contains(path),
+                  let name = path.split(separator: "/").last, !name.hasPrefix("."),
+                  !root.excludes(path, application: name.lowercased().hasSuffix(".app")),
+                  let score = parsed.score(path) else { continue }
+            // Missing dates are common. NSMetadataItem.values(forAttributes:) can throw for nil values.
+            hits.append(FileHit(id: path, name: String(name), path: path,
+                                lastUsed: item.value(forAttribute: "kMDItemLastUsedDate") as? Date,
+                                modified: item.value(forAttribute: "kMDItemContentModificationDate") as? Date,
+                                matchScore: score))
+            if !sentFirst && hits.count == 1 {
+                continuation?.yield(.rows(hits))
+                sentFirst = true
+            }
+            if limit.reached(afterApplication: name.lowercased().hasSuffix(".app")) { break }
         }
-        return hits
+        q.enableUpdates()
+        if hits.count > 1 || final {
+            continuation?.yield(.rows(hits))
+            sentFirst = true
+        }
+        if final { stop() }
     }
 }

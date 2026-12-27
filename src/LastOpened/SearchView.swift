@@ -2,13 +2,35 @@ import SwiftUI
 
 struct SearchView: View {
     @ObservedObject var model: AppModel
-    @FocusState private var fieldFocused: Bool
+    let panel: SearchPanel
 
     var body: some View {
         VStack(spacing: 0) {
             searchField
             Divider().background(Color.white.opacity(0.08))
+            if let notice = model.shortcutNotice {
+                Text(notice)
+                    .font(.system(size: 12)).foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            }
             results
+            if let id = model.state.selected, let hit = model.hits.first(where: { $0.id == id }) {
+                Text(verbatim: hit.path)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .lineLimit(3).truncationMode(.middle).help(hit.path)
+                    .padding(.horizontal, 14).padding(.vertical, 6)
+            }
+            if !model.issue.isEmpty {
+                HStack {
+                    Text(model.issue + " · 检查路径或访问权限后重试")
+                        .foregroundStyle(.orange).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("重试") { model.retry() }.focusable(false)
+                }
+                .font(.system(size: 12)).padding(.horizontal, 14).padding(.vertical, 6)
+            }
             footer
         }
         .frame(width: 680)
@@ -18,7 +40,6 @@ struct SearchView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
         )
-        .onAppear { fieldFocused = true }
     }
 
     private var panelBackground: some View {
@@ -30,24 +51,7 @@ struct SearchView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(Color.white.opacity(0.55))
-            TextField("搜索文件名或路径", text: $model.query)
-            .textFieldStyle(.plain)
-            .font(.system(size: 16))
-            .foregroundStyle(Color.white.opacity(0.92))
-            .focused($fieldFocused)
-            .onSubmit { model.openSelected() }
-            .onChange(of: model.query) { _, newValue in
-                model.queryChanged(newValue)
-            }
-            if !model.query.isEmpty {
-                Button(action: { model.query = "" }) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(Color.white.opacity(0.40))
-                }
-                .buttonStyle(.plain)
-                .help("清除")
-            }
+            QueryField(panel: panel, text: model.query).frame(height: 24)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 13)
@@ -64,23 +68,36 @@ struct SearchView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 1) {
-                        ForEach(Array(model.hits.enumerated()), id: \.element.id) { index, hit in
-                            ResultRow(hit: hit, selected: index == model.selection, query: model.query)
-                                .id(index)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    model.selection = index
-                                    model.openSelected()
+                        ForEach(model.hits) { hit in
+                            let token = model.state.token(hit.id)
+                            HStack(spacing: 0) {
+                                ResultRow(hit: hit, selected: hit.id == model.state.selected, query: model.query)
+                                    .padding(.leading, hit.copies.isEmpty && model.isExpanded(hit) ? 22 : 0)
+                                    .overlay(RowWitness(token: token, receivesFilePress: hit.dragIdentity != nil,
+                                                        receivesApplicationPress: hit.application != nil))
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if hit.dragIdentity == nil && hit.application == nil { panel.choose(token) }
+                                    }
+                                if !hit.copies.isEmpty {
+                                    let open = model.isExpanded(hit)
+                                    Button {
+                                        panel.disclose(token, open: !open)
+                                    } label: {
+                                        Label("另 \(hit.copies.count) 份", systemImage: open ? "chevron.down" : "chevron.right")
+                                    }
+                                    .font(.system(size: 12)).focusable(false).padding(.trailing, 14)
+                                    .help("⌘⌥→ 展开，⌘⌥← 收起。输入应用名和 @版本号 可筛选副本")
                                 }
+                            }
+                            .id(hit.id)
                         }
                     }
                     .padding(.vertical, 6)
                 }
-                .frame(maxHeight: 420)
-                .onChange(of: model.selection) { _, newValue in
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        proxy.scrollTo(newValue, anchor: .center)
-                    }
+                .frame(height: min(420, 12 + 72 * CGFloat(model.hits.count)))
+                .onChange(of: model.state.selected) { _, id in
+                    if let id { proxy.scrollTo(id, anchor: .center) }
                 }
             }
         }
@@ -88,20 +105,20 @@ struct SearchView: View {
 
     private var emptyMessage: String {
         switch model.phase {
-        case .idle: return "输入文件名，在主目录里按文件名搜索"
+        case .idle: return "搜索主目录和本机应用，也可输入完整路径"
         case .searching: return "正在搜索…"
-        case .done: return "没有匹配的文件"
-        case .failed(let message): return message
+        case .done: return "没有匹配项，请换个关键词或检查路径"
+        case .failed: return "未能取得结果"
         }
     }
 
     private var footer: some View {
         HStack {
-            Text("↑↓ 选择  ·  ↵ 打开  ·  ⌘↵ 在 Finder 中定位  ·  ⌘C 复制路径")
+            Text("↑↓ 选择  ·  Return 打开  ·  ⌘Return 定位  ·  ⌘C 复制路径  ·  Esc 收起")
                 .font(.system(size: 11))
                 .foregroundStyle(Color.white.opacity(0.38))
             Spacer(minLength: 12)
-            Text(model.statusText)
+            Text(model.issue.isEmpty ? model.statusText : "\(model.hits.count) 项")
                 .font(.system(size: 11))
                 .foregroundStyle(Color.white.opacity(0.38))
                 .lineLimit(1)
@@ -127,6 +144,12 @@ private struct ResultRow: View {
                         .foregroundStyle(Color.white.opacity(0.94))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    if let app = hit.application {
+                        let version = app.version.isEmpty ? "版本未知" : app.version
+                        let build = app.build.isEmpty || app.build == app.version ? "" : " (\(app.build))"
+                        Text(version + build).font(.system(size: 11)).foregroundStyle(.secondary)
+                            .lineLimit(1).help(version + build)
+                    }
                     if hit.isMostRecentlyOpened {
                         Tag(text: "最近打开", tint: Color(red: 0.35, green: 0.62, blue: 0.98))
                     }
@@ -138,6 +161,7 @@ private struct ResultRow: View {
                     .font(.system(size: 11))
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .help(hit.path)
                 Text("\(TimeLabel.opened(hit.lastUsed))  ·  \(TimeLabel.modified(hit.modified))")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.white.opacity(0.62))

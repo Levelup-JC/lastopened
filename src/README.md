@@ -1,6 +1,6 @@
 # Source
 
-Swift and SwiftUI menu-bar app. Search goes through Spotlight (`NSMetadataQuery`). The global shortcut is registered with Carbon's `RegisterEventHotKey` and can be changed from the menu-bar menu. Filetor's search only filters the current folder and is not used here; see [NOTICE](NOTICE).
+Swift and SwiftUI menu-bar app, version 0.2.3 (build 203). Search goes through Spotlight (`NSMetadataQuery`), with a directory walk when Spotlight returns nothing. Application copies are grouped from the bundle on disk. A result row for one ordinary local file can be dragged out as a copy. The global shortcut is registered with Carbon's `RegisterEventHotKey` and can be changed from the menu-bar menu. Filetor's search only filters the current folder and is not used here; see [NOTICE](NOTICE).
 
 ## Build
 

@@ -1,234 +1,195 @@
-import AppKit
 import Combine
 import Foundation
 
-/// One Spotlight hit, plus the labels we add when several results share a name.
-struct FileHit: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let path: String
-    let lastUsed: Date?
-    let modified: Date?
-    var isMostRecentlyOpened: Bool = false
-    var isMostRecentlyModified: Bool = false
-    /// How loosely the path matched. Lower comes first; zero is an exact match.
-    var matchScore: Int = 0
-
-    /// The newer of the two dates. Files with no open record still sort by when they changed.
-    var lastActivity: Date { max(lastUsed ?? .distantPast, modified ?? .distantPast) }
-
-    var url: URL { URL(fileURLWithPath: path) }
-}
-
-enum SearchPhase: Equatable {
-    case idle
-    case searching
-    case done
-    case failed(String)
-}
-
-/// Owns the query, the result list, and which row is selected.
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var query: String = ""
-    @Published var hits: [FileHit] = []
-    @Published var selection: Int = 0
-    @Published var phase: SearchPhase = .idle
-    @Published var statusText: String = "输入文件名开始搜索"
+    @Published private(set) var state = Selection()
+    @Published private(set) var query = ""
+    @Published private(set) var hits: [FileHit] = []
+    @Published private(set) var phase: SearchPhase = .idle
+    @Published var statusText = "输入文件名开始搜索"
+    @Published var shortcutNotice: String?
+    @Published private(set) var issue = ""
+    var engine: Search
+    var holdingFile = false
+    private var deferred: Snapshot?
+    private var groups: [FileHit] = []
+    private var expanded: Set<ApplicationInfo.Family> = []
+    private var task: Task<Void, Never>?
+    var observed: ((Snapshot) -> Void)?
+    var perform: (Intent) -> Void = { _ in }
 
-    /// Home directory. Spotlight still only returns what the user can read.
-    let searchRoot: URL = FileManager.default.homeDirectoryForCurrentUser
+    init(engine: Search) { self.engine = engine }
 
-    static let resultLimit = 200
-
-    private let engine = SpotlightSearch()
-    private var debounce: Task<Void, Never>?
-    private var requestID = 0
-    /// The text the running Spotlight query was started with, so keystrokes do not restart it.
-    private var activeQuery = ""
-
-    func setQuery(_ text: String) {
-        query = text
-        queryChanged(text)
+    func summon(focused: Bool) {
+        guard !holdingFile else { return }
+        let wasVisible = state.visible
+        let intent = state.summon(focused: focused)
+        if !wasVisible || intent == .hide { reset() }
+        perform(intent)
     }
 
-    /// Called after the field text changes. The field itself owns the text.
-    func queryChanged(_ text: String) {
-        selection = 0
-        debounce?.cancel()
+    private func reset() {
+        task?.cancel()
+        task = nil
+        hits = []
+        groups = []
+        expanded = []
+        query = ""
+        issue = ""
+        phase = .idle
+        statusText = "输入文件名开始搜索"
+    }
+
+    func dismiss() {
+        guard !holdingFile else { return }
+        deferred = nil
+        state.hide()
+        reset()
+        perform(.hide)
+    }
+
+    func actionFailed(_ message: String) {
+        task?.cancel()
+        state.invalidate(marked: false)
+        hits = []
+        groups = []
+        expanded = []
+        phase = .failed(message)
+        issue = message
+        statusText = "操作未完成"
+    }
+
+    func retry() {
+        guard state.visible, !state.composing, !query.isEmpty else { return }
+        edit(query, marked: false, refresh: true)
+    }
+
+    func edit(_ text: String, marked: Bool, event: Int? = nil, refresh: Bool = false) {
+        guard !holdingFile else { return }
+        if let event { state.suppress(event) }
+        guard refresh || text != query || state.composing != marked else { return }
+        task?.cancel()
+        state.invalidate(marked: marked)
+        issue = ""
+        hits = []
+        groups = []
+        expanded = []
+        query = text
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            requestID += 1
-            activeQuery = ""
-            engine.stop()
-            hits = []
+        guard !marked && !trimmed.isEmpty && state.visible else {
             phase = .idle
-            statusText = "输入文件名开始搜索"
+            statusText = marked ? "正在输入" : "输入文件名开始搜索"
             return
         }
         phase = .searching
         statusText = "正在搜索…"
-        let id = requestID + 1
-        requestID = id
-        debounce = Task { [weak self] in
-            // Wait until typing pauses. A short delay restarts Spotlight on every
-            // keystroke, and the first query then blocks the one for the full text.
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            guard !Task.isCancelled else { return }
-            await self?.runSearch(trimmed, requestID: id)
+        let generation = state.generation
+        task = engine.start(trimmed) { [weak self] snapshot in
+            self?.accept(snapshot, generation: generation)
         }
     }
 
-    func clear() {
-        setQuery("")
-    }
-
-    func moveSelection(_ delta: Int) {
-        guard !hits.isEmpty else { return }
-        let next = min(max(selection + delta, 0), hits.count - 1)
-        selection = next
-    }
-
-    /// Opens the file with Launch Services, which is what updates kMDItemLastUsedDate.
-    func openSelected() {
-        guard let hit = selectedHit else { return }
-        NSWorkspace.shared.open(hit.url)
-        SearchPanel.shared.orderOut(nil)
-    }
-
-    func revealSelected() {
-        guard let hit = selectedHit else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([hit.url])
-        SearchPanel.shared.orderOut(nil)
-    }
-
-    func copySelectedPath() {
-        guard let hit = selectedHit else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(hit.path, forType: .string)
-        statusText = "已复制路径"
-    }
-
-    var selectedHit: FileHit? {
-        guard hits.indices.contains(selection) else { return nil }
-        return hits[selection]
-    }
-
-    private func runSearch(_ text: String, requestID id: Int) async {
-        let parsed = PathQuery.parse(text)
-        let root = searchRoot
-        // A newer keystroke already replaced this text. Drop it instead of cancelling the query.
-        guard text == query.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-        activeQuery = text
-        var found: [FileHit]
-        if parsed.fileNameContains.isEmpty {
-            found = DirectoryScan.files(under: root, matching: parsed, limit: Self.candidateLimit)
-        } else {
-            let outcome = await engine.search(
-                nameContains: parsed.fileNameContains,
-                under: root,
-                limit: Self.candidateLimit,
-                keep: { Self.accepted($0.path, parsed: parsed) }
-            )
-            guard id == requestID else { return }
-            switch outcome {
-            case .success(let spotlight):
-                found = spotlight.filter { Self.accepted($0.path, parsed: parsed) }
-                if found.isEmpty {
-                    found = DirectoryScan.files(under: root, matching: parsed, limit: Self.candidateLimit)
-                }
-            case .failure(let error):
-                found = DirectoryScan.files(under: root, matching: parsed, limit: Self.candidateLimit)
-                if found.isEmpty {
-                    hits = []
-                    phase = .failed(error.localizedDescription)
-                    statusText = "搜索失败：\(error.localizedDescription)"
-                    return
-                }
-            }
+    func accept(_ result: Snapshot, generation: Int) {
+        if holdingFile {
+            // Each delivery is a full snapshot. Freeze the visible rows and selection
+            // until mouse-up, including the interval before AppKit recognizes a pan.
+            if !state.finished, generation == state.generation, deferred?.final != true,
+               result.sequence > (deferred?.sequence ?? state.batch) { deferred = result }
+            return
         }
-        guard id == requestID else { return }
-        do {
-            found = found.compactMap { hit -> FileHit? in
-                guard let score = parsed.score(hit.path) else { return nil }
-                var copy = hit
-                copy.matchScore = score
-                return copy
-            }
-            hits = Self.labeled(Self.ranked(found))
-            if hits.count > Self.resultLimit { hits = Array(hits.prefix(Self.resultLimit)) }
-            selection = 0
-            phase = .done
-            if hits.isEmpty {
-                statusText = "没有匹配的文件"
-            } else if hits.count >= Self.resultLimit {
-                statusText = "显示前 \(Self.resultLimit) 项，缩短关键词可以看到更多"
-            } else {
-                statusText = "\(hits.count) 项"
-            }
+        let selected = state.selected.flatMap { id in hits.first { $0.id == id } }
+        // Never transfer selection to a new representative or expand a group on refresh.
+        let rows = Self.flatten(result.hits, expanded)
+        guard state.receive(rows.map(\.id), generation: generation, sequence: result.sequence,
+                            final: result.final) else { return }
+        if let selected, let current = rows.first(where: { $0.id == selected.id }),
+           current.application != selected.application || current.path != selected.path {
+            state.blur()
         }
+        groups = result.hits
+        hits = rows
+        let denied = result.denied.isEmpty ? "" : "未授权，已跳过 " + result.denied.joined(separator: "、")
+        let warning = [denied, result.notice].filter { !$0.isEmpty }.joined(separator: " · ")
+        issue = warning
+        if result.final {
+            phase = hits.isEmpty && !warning.isEmpty ? .failed(warning) : .done
+            statusText = warning.isEmpty ? (groups.count >= 200 ? "前 200 项" : "\(groups.count) 项") : warning
+        } else { statusText = "\(groups.count) 项 · 继续搜索…" }
+        observed?(result)
     }
 
-    /// How many files the directory fallback reads before it stops. Spotlight has its own cap.
-    static let candidateLimit = 20000
-
-    /// Exact names and tight path matches first, then the most recent activity.
-    static func ranked(_ hits: [FileHit]) -> [FileHit] {
-        hits.sorted {
-            if $0.matchScore != $1.matchScore { return $0.matchScore < $1.matchScore }
-            return $0.lastActivity > $1.lastActivity
-        }
-    }
-
-    /// Library, caches, logs and dependency trees are noise. Turn off in the menu.
-    static let excludedComponents: Set<String> = [
-        "Library", "node_modules", ".git", "DerivedData", "Caches", "Logs",
-        ".build", "Pods", ".next", "dist", "build", "vendor", ".cache", "__pycache__",
-    ]
-
-    nonisolated private static var defaults: UserDefaults {
-        UserDefaults(suiteName: "app.levelup.lastopened") ?? .standard
-    }
-
-    nonisolated static var excludesNoise: Bool {
-        get { defaults.object(forKey: "excludeNoiseDirectories") as? Bool ?? true }
-        set { defaults.set(newValue, forKey: "excludeNoiseDirectories") }
-    }
-
-    static func accepted(_ path: String, parsed: PathQuery) -> Bool {
-        guard parsed.matches(path) else { return false }
-        guard excludesNoise else { return true }
-        let components = Set(path.split(separator: "/").map(String.init))
-        return components.isDisjoint(with: excludedComponents)
-    }
-
-    /// Marks, inside each same-name group, the copy opened most recently and the copy modified most recently.
-    static func labeled(_ hits: [FileHit]) -> [FileHit] {
-        var groups: [String: [Int]] = [:]
-        for (index, hit) in hits.enumerated() {
-            groups[hit.name, default: []].append(index)
-        }
-        var result = hits
-        for indexes in groups.values where indexes.count > 1 {
-            let opened = indexes.max { lhs, rhs in
-                (hits[lhs].lastUsed ?? .distantPast) < (hits[rhs].lastUsed ?? .distantPast)
-            }
-            let modified = indexes.max { lhs, rhs in
-                (hits[lhs].modified ?? .distantPast) < (hits[rhs].modified ?? .distantPast)
-            }
-            if let opened, hits[opened].lastUsed != nil {
-                result[opened].isMostRecentlyOpened = true
-            }
-            if let modified, hits[modified].modified != nil {
-                result[modified].isMostRecentlyModified = true
+    private static func flatten(_ groups: [FileHit], _ open: Set<ApplicationInfo.Family>) -> [FileHit] {
+        guard !open.isEmpty else { return groups }
+        var result: [FileHit] = []
+        for group in groups {
+            result.append(group)
+            if let family = group.application?.family, open.contains(family) {
+                result.append(contentsOf: group.copies)
             }
         }
         return result
     }
-}
 
-struct SpotlightFailure: LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
+    func isExpanded(_ hit: FileHit) -> Bool {
+        hit.application?.family.map(expanded.contains) == true
+    }
+
+    @discardableResult
+    func disclose(_ token: RowToken, open: Bool, focused: Bool, drawn: Bool) -> Bool {
+        guard focused, drawn, state.visible, !state.composing, !holdingFile, token == state.token(token.id),
+              let hit = hits.first(where: { $0.id == token.id }), let family = hit.application?.family,
+              groups.contains(where: { $0.application?.family == family && !$0.copies.isEmpty })
+        else { return false }
+        if open { expanded.insert(family) } else { expanded.remove(family) }
+        let rows = Self.flatten(groups, expanded)
+        state.display(rows.map(\.id))
+        hits = rows
+        return true
+    }
+
+    func fileForPress(_ row: RowToken) -> FileHit? {
+        guard state.visible, !state.composing, row == state.token(row.id),
+              let hit = hits.first(where: { $0.id == row.id }), hit.dragIdentity != nil else { return nil }
+        if let deferred, !deferred.hits.contains(where: {
+            $0.id == hit.id && $0.path == hit.path && $0.dragIdentity == hit.dragIdentity
+        }) { return nil }
+        return hit
+    }
+
+    func resumeResults() {
+        guard let result = deferred else { return }
+        deferred = nil
+        accept(result, generation: state.generation)
+    }
+
+    func blur() { if !holdingFile { state.blur() } }
+    func block(_ event: Int) { state.suppress(event) }
+    func click(_ row: RowToken, focused: Bool, drawn: Bool) {
+        guard !holdingFile else { return }
+        _ = state.click(row, focused: focused, drawn: drawn)
+    }
+
+    @discardableResult
+    func key(_ key: Key, event: Int, marked: Bool = false, repeated: Bool = false,
+             focused: Bool = true, painted: RowToken? = nil, rowsVisible: Bool = true,
+             navigationStart: RowToken? = nil) -> Intent {
+        guard !holdingFile else { return .handled }
+        let intent = state.route(key, event: event, marked: marked, repeated: repeated,
+                                 focused: focused, painted: painted, rowsVisible: rowsVisible,
+                                 navigationStart: navigationStart)
+        switch intent {
+        case .hide: reset()
+        case .open, .reveal:
+            task?.cancel()
+        case .copy(let id):
+            guard let hit = hits.first(where: { $0.id == id }) else { return .handled }
+            perform(.copy(hit.path))
+            return intent
+        case .pass, .handled: return intent
+        default: break
+        }
+        perform(intent)
+        return intent
+    }
 }
