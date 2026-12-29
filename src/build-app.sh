@@ -18,6 +18,7 @@ mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 cp "$BIN" "$OUT/Contents/MacOS/LastOpened"
 cp Info.plist "$OUT/Contents/Info.plist"
 cp NOTICE "$OUT/Contents/Resources/NOTICE"
+cp -R LastOpened/FeltIcons "$OUT/Contents/Resources/FeltIcons"
 
 # Ad-hoc sign so Launch Services will open it. This is not a Developer ID signature.
 codesign --force --deep --sign - "$OUT" >/dev/null
