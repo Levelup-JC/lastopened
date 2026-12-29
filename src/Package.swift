@@ -10,7 +10,8 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "LastOpened",
-            path: "LastOpened"
+            path: "LastOpened",
+            resources: [.copy("FeltIcons")]
         )
     ]
 )
